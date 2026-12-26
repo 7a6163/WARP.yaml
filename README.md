@@ -1,6 +1,6 @@
 # 🛰️ Warp.yaml · 一键部署你自己的 WARP 订阅
 
-把 Cloudflare WARP 变成一条能直接粘进 **Mihomo / Clash Meta** 的订阅链接。
+把 Cloudflare WARP 变成一条能直接粘进 **Mihomo / Clash Meta** 的订阅链接（也支持小火箭与 Surge）。
 
 ![登录页面](./img/1.png)
 ![后台页面](./img/2.png)
@@ -85,6 +85,7 @@
 - **右侧二维码**：手机扫一下直接导入
 - **导入 Clash**：尝试用 `clash://install-config?...` 唤起本机 Clash 客户端
 - **导入小火箭**：尝试用 `shadowrocket://add/sub://...` 唤起 Shadowrocket（小火箭）添加订阅
+- **Surge**：复制同一条链接，在 Surge 里「从 URL 下载配置」即可（仅 WireGuard 节点，见下方「Surge 订阅」）
 
 ### 4. 可选：换成住宅 IP 出口（🏠 落地选择）
 
@@ -168,7 +169,7 @@ WARP 系合计 **102 个节点**。缺省端口：AmneziaWG `2408`、MASQUE `443
 所以一份完整 YAML 订阅的 `proxies` 通常是 **102 个 WARP 节点 + 最多 48 个落地节点 = 最多 150 个节点**；
 一个落地节点都没有时（首次部署且上游不可达）就是 102 个节点（与是否带落地节点无关，WARP 节点数不变）。
 
-端点也可以在线更新：**每次生成订阅**（YAML 与小火箭两条分支都会）实时 `fetch` 一次上游 `ips.json`
+端点也可以在线更新：**每次生成订阅**（YAML、小火箭与 Surge 三条分支都会）实时 `fetch` 一次上游 `ips.json`
 （`${ADMIN_RAW_BASE}/ips.json`，默认 `https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin/ips.json`，
 透传访问者请求的 `User-Agent`（请求未带 UA 时不主动设置），**3 秒超时**）。该文件与 `_worker.js` 内置的 `CFG.endpoints` 同结构：
 `{"AmneziaWG":{"ips":[...],"ipv6s":[...],"ports":[...]},"MASQUE":{"ips":[...],"ipv6s":[...],"ports":[...]},"MASQUE_H2":{"ips":[...],"ipv6s":[...],"ports":[...]}}`。
@@ -328,6 +329,17 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
   `ipv6: false`）；公共中继由志愿者提供，随时可能下线、限速或拒绝握手，列表本身也会几小时换一批，
   所以不要把它当稳定专线；分类靠 `HostName` 先验（`public-vpn` 前缀判机房），不排除任何节点、只影响排序。
 
+### Surge 订阅
+
+请求 UA 含 `surge` 时，`/sub` 返回一份完整的 Surge 托管配置（`#!MANAGED-CONFIG`，每 24 小时更新）：
+
+- **只有 WireGuard 节点**（`WireGuard-1`…）：沿用 `AmneziaWG` 的端点与凭证，但不带混淆参数，因为 Surge 不支持 AmneziaWG。
+  会识别并封锁 WireGuard 握手的网络下，这些节点可能连不上。
+- **不含 MASQUE 与落地节点**：Surge 的 MASQUE 只有 CONNECT / CONNECT-UDP，WARP 用的是 CONNECT-IP；Surge 也没有 OpenVPN 出站。
+- WARP 的 `reserved` 三字节写进 `client-id`，需要 Surge iOS 5.3.1+ / Mac 4.10.3+。
+- 分流规则从简：局域网与 `GEOIP,CN` 直连，其余走「🚀 节点选择」。
+- 必须作为**完整配置**导入；用 `policy-path` 引用时 Surge 只读 `[Proxy]` 行，会丢掉 `[WireGuard ...]` 段。
+
 ### 接口一览
 
 | 方法 | 路径 | 鉴权 | 作用 |
@@ -340,7 +352,7 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 | POST | `/api/subtoken/reset` | 是 | 重新生成订阅 token |
 | POST | `/api/reg` | 是 | 注册凭证（`stage`: `wg` / `masque` / `all`） |
 | GET | `/api/keys` | 是 | 导出完整凭证（**唯一含私钥的接口**） |
-| GET | `/sub?token=...` | token | 订阅配置；token 缺失/错误一律 404，不返回任何提示。按请求 UA 分流：UA 小写包含 `shadowrocket` 返回小火箭订阅（`wg://` / `masque://` 链接的 Base64 列表，`text/plain`），其余 UA 返回 mihomo YAML；来源 IP 为 IPv6（优先 `CF-Connecting-IP`，缺失回退 `X-Forwarded-For` 首项 / `X-Real-IP` 判定）时追加各协议 `ipv6s` 补充节点，否则保持原 IPv4 输出不变 |
+| GET | `/sub?token=...` | token | 订阅配置；token 缺失/错误一律 404，不返回任何提示。按请求 UA 分流：UA 小写包含 `shadowrocket` 返回小火箭订阅（`wg://` / `masque://` 链接的 Base64 列表，`text/plain`），包含 `surge` 返回 Surge 托管配置（`text/plain`），其余 UA 返回 mihomo YAML；来源 IP 为 IPv6（优先 `CF-Connecting-IP`，缺失回退 `X-Forwarded-For` 首项 / `X-Real-IP` 判定）时追加各协议 `ipv6s` 补充节点，否则保持原 IPv4 输出不变 |
 | GET | `/stats` | 否 | 公开统计（免鉴权、不读 KV）：实时拉取 `ips.json`（透传访问者请求的 `User-Agent`，请求未带 UA 时不主动设置）后返回 JSON，示例 `{"ok":true,"AmneziaWG":60,"MASQUE_H2":14,"MASQUE_H3":28,"total":102}` —— `AmneziaWG` / `MASQUE_H2` / `MASQUE_H3` 为各协议节点数（字段名即协议原名），`total` 为合计（`application/json; charset=utf-8`、`Cache-Control: no-store`）；`/api/stats` 为同义别名，只接受 GET / HEAD（HEAD 同头无正文），其它方法 405 |
 | GET | `/admin` | 是 | 301 → `/admin/` |
 | GET | `/admin/*` | 是 | 反代 `ADMIN_RAW_BASE` 的静态资源（缓存 300s） |

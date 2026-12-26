@@ -31,8 +31,8 @@
  *   POST /api/subtoken/reset  重置订阅 token
  *   POST /api/reg             注册 WARP 凭证
  *   GET  /api/keys            导出完整凭证（含私钥，仅管理员）
- *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
- *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
+ *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，UA 含 surge 返回 Surge
+ *                             托管配置（仅 WireGuard 节点，见第 8.1.1 节），其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
  *                             来源 IP 为 IPv6 时额外追加各协议 ipv6s 字段的补充节点（端口复用 ports），否则保持 IPv4 输出不变）
  *   GET  /stats               公开统计（免鉴权、不读 KV；别名 /api/stats）：实时拉取 admin/ips.json 后
  *                             输出 JSON `{"ok":true,"AmneziaWG":n,"MASQUE_H2":n,"MASQUE_H3":n,"total":n}`（详见 handleStats）
@@ -2894,6 +2894,51 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
 }
 
 /* ---------------------------------------------------------------------------
+ * 8.1.1 Surge 订阅：完整托管配置，仅含 WireGuard 节点
+ *
+ *   - Surge 不支持 AmneziaWG 与 OpenVPN；它的 MASQUE 只有 CONNECT / CONNECT-UDP，而 WARP 走
+ *     CONNECT-IP。因此只复用 AmneziaWG 的端点与凭证，按不带混淆的标准 WireGuard 输出
+ *     （s1/s2=0、h1..h4=1..4 本来就是标准握手，WARP 服务端照常接受）。
+ *   - 必须是完整配置：Surge 的 policy-path 只读 [Proxy] 行，会丢掉 [WireGuard *] 段。
+ * ------------------------------------------------------------------------- */
+
+/**
+ * 生成 Surge 托管配置。
+ * @param {object} wg AmneziaWG 设备记录（KV warp:wg:v1）
+ * @param {string} subUrl 本订阅的完整地址（写进 #!MANAGED-CONFIG，供 Surge 自动更新）
+ * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
+ * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加 ipv6s 补充节点）
+ * @returns {string} Surge 配置正文
+ */
+function 生成Surge配置(wg, subUrl, endpoints = CFG.endpoints, includeIpv6 = false) {
+    assertWgPrivateKey(wg.privateKey);
+    const targets = expandEndpoints(PROTOCOL_AWG, null, endpoints, includeIpv6);
+    const names = targets.map((_, index) => `WireGuard-${index + 1}`);
+    const sections = targets.map((endpoint, index) => `[WireGuard ${names[index]}]
+private-key = ${wg.privateKey}
+self-ip = 172.16.0.2
+dns-server = ${CFG.dns.join(", ")}
+mtu = ${CFG.mtu}
+peer = (public-key = ${wg.serverPublicKey || WG_SERVER_PUBLIC_KEY}, allowed-ips = 0.0.0.0/0, endpoint = ${srHostPort(endpoint)}, client-id = ${wgReserved(wg).join("/")})
+`);
+    return `#!MANAGED-CONFIG ${subUrl} interval=86400 strict=false
+
+[Proxy]
+${names.map((name) => `${name} = wireguard, section-name=${name}`).join("\n")}
+
+[Proxy Group]
+🚀 节点选择 = select, ⚡ 自动选择, ${names.join(", ")}, DIRECT
+⚡ 自动选择 = url-test, ${names.join(", ")}
+
+[Rule]
+RULE-SET,LAN,DIRECT
+GEOIP,CN,DIRECT
+FINAL,🚀 节点选择,dns-failed
+
+${sections.join("\n")}`;
+}
+
+/* ---------------------------------------------------------------------------
  * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
  * 数据来源：VPN Gate 公共 API（CSV，第 14 列 = 整份 .ovpn 的 base64）。
@@ -4411,6 +4456,11 @@ function isShadowrocketUa(ua) {
     return String(ua === null || ua === undefined ? "" : ua).toLowerCase().includes("shadowrocket");
 }
 
+/** 按请求 UA 判断是否为 Surge 客户端（UA 全小写后包含 "surge"）。 */
+function isSurgeUa(ua) {
+    return String(ua === null || ua === undefined ? "" : ua).toLowerCase().includes("surge");
+}
+
 /**
  * 取访问者来源 IP（用于判断订阅请求是否来自 IPv6）。
  * 优先 Cloudflare 的 `CF-Connecting-IP`；本地/测试环境可回退 `X-Forwarded-For` 首项或 `X-Real-IP`。
@@ -4451,8 +4501,9 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     const masque = await kvJson(env, KV_MASQUE);
     if (!wg || !masque) return subNotFound();
 
-    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
+    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；Surge 返回托管配置；其余一律 mihomo YAML
     const shadowrocket = isShadowrocketUa(ua);
+    const surge = !shadowrocket && isSurgeUa(ua);
     let body = "";
     try {
         if (shadowrocket) {
@@ -4460,6 +4511,10 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
             // 但同样实时拉一次 admin/ips.json 决定节点端点
             const endpoints = await resolveEndpoints(env, ua);
             body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6);
+        } else if (surge) {
+            // 与小火箭分支一样不含落地节点，不碰 VPN Gate 与 vpngate:pool:v2
+            const endpoints = await resolveEndpoints(env, ua);
+            body = 生成Surge配置(wg, `${url.origin}/sub?token=${token}`, endpoints, includeIpv6);
         } else {
             // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）与在线端点配置。
             // 两者都永不抛错：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]；
@@ -4476,6 +4531,12 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     }
     if (shadowrocket) {
         return new Response(body, { status: 200, headers: TEXT_HEADERS });
+    }
+    if (surge) {
+        return new Response(body, {
+            status: 200,
+            headers: { ...TEXT_HEADERS, "content-disposition": 'attachment; filename="Warp.conf"' },
+        });
     }
     return new Response(body, {
         status: 200,
